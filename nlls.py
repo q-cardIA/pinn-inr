@@ -1,6 +1,15 @@
 import numpy as np
-from scipy.optimize import curve_fit
+from scipy.optimize import minimize
 from tqdm import tqdm
+
+# Dictionary grid used to initialise the fit (Fp, vp, ve, PS)
+FP_GRID = np.linspace(0.01, 3.0, 20)
+VP_GRID = np.linspace(0.03, 0.2, 10)
+VE_GRID = np.linspace(0.10, 0.65, 25)
+PS_GRID = np.linspace(0.4, 1.8, 12)
+
+# L-BFGS-B bounds (Fp, vp, ve, PS)
+BOUNDS = [(0, None), (0, 0.2), (0.10, 0.65), (0.4, 2.0)]
 
 
 def two_cxm_numpy(Fp, vp, ve, PS, time, aif, dt):
@@ -40,38 +49,46 @@ def two_cxm_numpy(Fp, vp, ve, PS, time, aif, dt):
     return np.clip(ct, 0.0, None)
 
 
-def fit_pixel(ct_meas, aif, time, dt):
-    """NLLS fit of the 2CXM to a single pixel time series.
+def build_dictionary(aif, time, dt):
+    """2CXM curves for every combination of the initialisation grid.
+
+    Returns:
+        dict_params: [K, 4] (Fp, vp, ve, PS)
+        dict_curves: [K, T]
+    """
+    grids = np.meshgrid(FP_GRID, VP_GRID, VE_GRID, PS_GRID, indexing="ij")
+    dict_params = np.stack([g.ravel() for g in grids], axis=-1)
+    dict_curves = np.stack(
+        [two_cxm_numpy(*p, time, aif, dt) for p in dict_params], axis=0
+    )
+    return dict_params, dict_curves
+
+
+def _sse(params, ct_meas, aif, time, dt):
+    return np.sum((ct_meas - two_cxm_numpy(*params, time, aif, dt)) ** 2)
+
+
+def fit_pixel(ct_meas, aif, time, dt, p0):
+    """L-BFGS-B fit of the 2CXM to a single pixel time series.
 
     Returns (params [Fp, vp, ve, PS], fitted_curve).
-    On failure returns (nan array, zeros).
     """
-    p0 = [1.0, 0.05, 0.2, 0.5]
-    lb = [1e-4, 1e-4, 1e-4, 1e-4]
-    ub = [10.0, 0.5, 1.0, 5.0]
-
-    # curve_fit requires a callable f(xdata, *params); xdata is a dummy here
-    # because two_cxm_numpy depends on the full time vector captured in closure.
-    def _model(_, Fp, vp, ve, PS):
-        return two_cxm_numpy(Fp, vp, ve, PS, time, aif, dt)
-
-    try:
-        popt, _ = curve_fit(
-            _model,
-            np.arange(len(ct_meas)),
-            ct_meas,
-            p0=p0,
-            bounds=(lb, ub),
-            maxfev=5000,
-        )
-        fitted = two_cxm_numpy(*popt, time, aif, dt)
-        return np.asarray(popt, dtype=np.float64), fitted
-    except (RuntimeError, ValueError):
-        return np.full(4, np.nan), np.zeros_like(ct_meas)
+    res = minimize(
+        _sse,
+        p0,
+        args=(ct_meas, aif, time, dt),
+        tol=1e-6,
+        method="L-BFGS-B",
+        bounds=BOUNDS,
+    )
+    return res.x, two_cxm_numpy(*res.x, time, aif, dt)
 
 
 def fit_slice(myo_curves, mask, aif, time, dt):
     """Pixel-wise NLLS fit over all masked pixels.
+
+    Each pixel is initialised with the best match (lowest MSE) from a
+    dictionary of 2CXM curves, then refined with L-BFGS-B.
 
     Args:
         myo_curves: [H, W, T] concentration array
@@ -81,19 +98,24 @@ def fit_slice(myo_curves, mask, aif, time, dt):
         dt:         scalar time-step
 
     Returns:
-        params_map: [H, W, 4]  (Fp, vp, ve, PS); zeros for failed/unmasked pixels
+        params_map: [H, W, 4]  (Fp, vp, ve, PS); zeros for unmasked pixels
         fitted_map: [H, W, T]
     """
     H, W, T = myo_curves.shape
     params_map = np.zeros((H, W, 4), dtype=np.float64)
     fitted_map = np.zeros((H, W, T), dtype=np.float64)
 
+    dict_params, dict_curves = build_dictionary(aif, time, dt)
+    dict_sq = np.sum(dict_curves**2, axis=1)
+
     coords = np.argwhere(mask == 1)
     for ix, iy in tqdm(coords, desc="NLLS"):
         ct_meas = myo_curves[ix, iy, :]
-        popt, fitted = fit_pixel(ct_meas, aif, time, dt)
-        if not np.any(np.isnan(popt)):
-            params_map[ix, iy, :] = popt
+        # MSE to every dictionary curve, up to a constant
+        dist = dict_sq - 2.0 * dict_curves @ ct_meas
+        p0 = dict_params[np.argmin(dist)]
+        popt, fitted = fit_pixel(ct_meas, aif, time, dt, p0)
+        params_map[ix, iy, :] = popt
         fitted_map[ix, iy, :] = fitted
 
     return params_map, fitted_map
