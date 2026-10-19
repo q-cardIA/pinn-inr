@@ -1,0 +1,32 @@
+training:
+  batch_size: 16
+  epochs: 1200
+  learning_rate: 0.0001
+  optimizer: Adam
+  lr_scheduler: None
+  loss_function: MSELoss 
+  regularization_type: None
+  loss_w_aif: 1.0
+  loss_w_myo: 2.0
+  loss_w_params: 2.0
+  start_params_epoch: 500
+  stop_aif_epochs_w: .95
+  stop_myo_epochs_w: .95
+
+network_architecture:
+  aif:
+    num_layers: 3
+    dim_hidden: 64
+    w0: 1
+    w0_initial: 1
+  myo:
+    num_layers: 4
+    dim_hidden: 128
+    w0: 20
+    w0_initial: 20
+  params:
+    num_layers: 4
+    dim_hidden: 128
+    w0: 5
+    w0_initial: 10
+
